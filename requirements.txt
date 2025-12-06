@@ -1,0 +1,10 @@
+# Database connection (SQL directo, sin ORM)
+psycopg2-binary>=2.9.9
+
+# Data processing
+pandas>=2.1.4
+requests>=2.31.0
+
+# Environment variables
+python-dotenv>=1.0.0
+
