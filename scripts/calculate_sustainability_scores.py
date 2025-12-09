@@ -172,7 +172,7 @@ def calculate_sustainability_scores(
     Calcular los 3 scores de sostenibilidad y el total
     
     Args:
-        sustainability_data: Datos de product_sustainability_data
+        sustainability_data: Datos de sostenibilidad del producto (de tabla products unificada)
         price: Precio del producto
         category_prices: Lista de precios de productos en la misma categoría
         use_carbon_interface: Si usar Carbon Interface API (opcional)
@@ -184,7 +184,7 @@ def calculate_sustainability_scores(
     carbon_footprint = None
     if use_carbon_interface:
         # Nota: Para usar Carbon Interface necesitaríamos el nombre del producto
-        # Por ahora usamos los datos de product_sustainability_data
+        # Por ahora usamos los datos de la tabla products unificada
         pass
     
     environmental_score = calculate_environmental_score(sustainability_data, carbon_footprint)
@@ -222,6 +222,7 @@ def calculate_sustainability_scores(
 def calculate_all_scores(conn, use_carbon_interface: bool = False):
     """
     Calcular scores de sostenibilidad para todos los productos en la base de datos
+    Actualiza los scores directamente en la tabla products unificada
     
     Args:
         conn: Conexión a PostgreSQL
@@ -234,25 +235,25 @@ def calculate_all_scores(conn, use_carbon_interface: bool = False):
     cursor = conn.cursor()
     
     try:
-        # 1. Obtener todos los productos con sus datos de sostenibilidad
+        # 1. Obtener todos los productos con sus datos de sostenibilidad (tabla unificada)
         query = """
             SELECT 
-                p.id,
-                p.category,
-                psd.carbon_footprint,
-                psd.ecoscore_score,
-                psd.ecoscore_grade,
-                psd.packaging_type,
-                psd.packaging_materials,
-                psd.packaging_recyclable,
-                psd.origin_country,
-                psd.countries_tags,
-                psd.is_fair_trade,
-                psd.is_organic,
-                psd.labels_tags
-            FROM products p
-            INNER JOIN product_sustainability_data psd ON p.id = psd.product_id
-            ORDER BY p.id
+                id,
+                category,
+                carbon_footprint,
+                ecoscore_score,
+                ecoscore_grade,
+                packaging_type,
+                packaging_materials,
+                packaging_recyclable,
+                origin_country,
+                countries_tags,
+                is_fair_trade,
+                is_organic,
+                labels_tags
+            FROM products
+            WHERE carbon_footprint IS NOT NULL OR ecoscore_score IS NOT NULL
+            ORDER BY id
         """
         
         cursor.execute(query)
@@ -330,33 +331,35 @@ def calculate_all_scores(conn, use_carbon_interface: bool = False):
                 use_carbon_interface=use_carbon_interface
             )
             
-            # Insertar o actualizar en sustainability_scores
-            insert_query = """
-                INSERT INTO sustainability_scores (
-                    product_id, economic_score, environmental_score, social_score, is_local
-                )
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (product_id) DO UPDATE SET
-                    economic_score = EXCLUDED.economic_score,
-                    environmental_score = EXCLUDED.environmental_score,
-                    social_score = EXCLUDED.social_score,
-                    is_local = EXCLUDED.is_local,
+            # Actualizar scores en la tabla products unificada
+            update_query = """
+                UPDATE products
+                SET 
+                    economic_score = %s,
+                    environmental_score = %s,
+                    social_score = %s,
+                    is_local = %s,
+                    calculated_at = CURRENT_TIMESTAMP,
                     updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
             """
             
-            cursor.execute(insert_query, (
-                product_id,
+            cursor.execute(update_query, (
                 scores['economic_score'],
                 scores['environmental_score'],
                 scores['social_score'],
-                scores['is_local']
+                scores['is_local'],
+                product_id
             ))
             
             if cursor.rowcount > 0:
-                if cursor.rowcount == 1:
-                    scores_inserted += 1
-                else:
+                # Verificar si ya tenía scores (actualización) o no (inserción)
+                cursor.execute("SELECT economic_score FROM products WHERE id = %s", (product_id,))
+                existing = cursor.fetchone()
+                if existing and existing[0] is not None:
                     scores_updated += 1
+                else:
+                    scores_inserted += 1
             
             if (scores_inserted + scores_updated) % 10 == 0:
                 logger.info(f"  Procesados {scores_inserted + scores_updated}/{len(products)} productos...")

@@ -6,6 +6,7 @@ Fase 1 - Tareas 8-10: Carga de datos de Open Food Facts y generación de datos s
 import requests
 import json
 import csv
+import sys
 import time
 import random
 import psycopg2
@@ -28,6 +29,8 @@ logging.basicConfig(
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+csv.field_size_limit(15 * 1024 * 1024)  
 
 BASE_DIR = Path(__file__).parent.parent
 DATA_RAW_DIR = BASE_DIR / "data" / "raw"
@@ -130,7 +133,7 @@ def _parse_tags(tags_str: str) -> List[str]:
     return tags
 
 
-def download_products_from_open_food_facts() -> List[Dict]:
+def download_products_from_open_food_facts(input_filename:str) -> List[Dict]:
     """
     Cargar productos desde el archivo CSV de Open Food Facts
     
@@ -142,7 +145,7 @@ def download_products_from_open_food_facts() -> List[Dict]:
     """
 
     
-    csv_file = DATA_RAW_DIR / "en.openfoodfacts.org.products.300000.csv"
+    csv_file = DATA_RAW_DIR / input_filename
     
     if not csv_file.exists():
         logger.error(f"✗ Archivo CSV no encontrado: {csv_file}")
@@ -201,14 +204,18 @@ def download_products_from_open_food_facts() -> List[Dict]:
                     except (ValueError, TypeError):
                         pass
                 
-                # Add condition to handle long ecoscore_grade values
+                # Handle ecoscore_grade: must be a single character (a-e) or None
                 if ecoscore_grade:
-                    if len(ecoscore_grade) > 1:
-                        # Print the problematic value and set to None
-                        print(f"Ecoscore grade con largo mayor a 1 encontrado: '{ecoscore_grade}'")
-                        product['ecoscore_grade'] = None  # Or use '' if you prefer
+                    ecoscore_grade_clean = ecoscore_grade.strip()
+                    if len(ecoscore_grade_clean) == 1 and ecoscore_grade_clean.lower() in ['a', 'b', 'c', 'd', 'e']:
+                        product['ecoscore_grade'] = ecoscore_grade_clean.lower()
                     else:
-                        product['ecoscore_grade'] = ecoscore_grade.strip()
+                        # Invalid grade (e.g., "unknown", empty, or invalid character)
+                        # Will be calculated later from ecoscore_score
+                        logger.debug(f"Ecoscore grade inválido '{ecoscore_grade}' para producto {code}, se calculará desde ecoscore_score")
+                        product['ecoscore_grade'] = None
+                else:
+                    product['ecoscore_grade'] = None
                 
                 # Extraer packaging
                 packaging_tags = _parse_tags(row.get('packaging_tags', ''))
@@ -222,10 +229,13 @@ def download_products_from_open_food_facts() -> List[Dict]:
                     logger.info(f"  Procesados {len(all_products)} productos...")
         
         # Eliminar duplicados por código de barras
+        # Incluir productos con ecoscore_score válido (ecoscore_grade puede ser None y se calculará después)
         unique_products = {}
         for product in all_products:
             barcode = product.get('code')
-            if barcode and barcode not in unique_products and product.get('ecoscore_score') and product.get('ecoscore_grade') != '':
+            # Incluir si tiene barcode y ecoscore_score válido
+            # ecoscore_grade puede ser None y se calculará en complete_sustainability_data
+            if barcode and barcode not in unique_products : #and product.get('ecoscore_score') is not None
                 unique_products[barcode] = product
         
         products_list = list(unique_products.values())[:]
@@ -246,16 +256,20 @@ def download_products_from_open_food_facts() -> List[Dict]:
         return []
 
 
-def extract_product_data(product_json: Dict) -> Dict:
+def extract_product_data_unified(product_json: Dict) -> Dict:
     """
-    Extraer y transformar datos del producto para la tabla products
+    Extraer y transformar todos los datos del producto para la tabla products unificada
+    Incluye información básica, datos de sostenibilidad y prepara para scores
     
     Args:
         product_json: JSON del producto de Open Food Facts
         
     Returns:
-        Diccionario con datos para insertar en tabla products
+        Diccionario con todos los datos para insertar en tabla products unificada
     """
+    # Completar información faltante necesaria para calcular el scoring
+    complete_sustainability_data(product_json)
+    
     # Extraer categoría (primera categoría disponible)
     categories = product_json.get('categories', '')
     category = categories.split(',')[0].strip() if categories else None
@@ -280,7 +294,77 @@ def extract_product_data(product_json: Dict) -> Dict:
         None
     )
     
+    # Extraer datos de ecoscore
+    ecoscore_data = product_json.get('ecoscore_data', {})
+    agribalyse = ecoscore_data.get('agribalyse', {})
+    
+    # Priorizar carbon_footprint del producto (ya completado) sobre agribalyse
+    carbon_footprint = product_json.get('carbon_footprint')
+    if not carbon_footprint:
+        carbon_footprint = agribalyse.get('co2_total')
+        if carbon_footprint:
+            carbon_footprint = float(carbon_footprint)
+    else:
+        carbon_footprint = float(carbon_footprint) if isinstance(carbon_footprint, (int, float)) else None
+    
+    ecoscore_score = product_json.get('ecoscore_score')
+    ecoscore_grade = product_json.get('ecoscore_grade')
+    
+    # Procesar packaging
+    packaging_materials_tags = product_json.get('packaging_materials_tags', [])
+    # Asegurar que es una lista
+    if isinstance(packaging_materials_tags, str):
+        packaging_materials_tags = [packaging_materials_tags]
+    packaging_type = None
+    if packaging_materials_tags:
+        # Determinar tipo principal de packaging
+        materials_str = ' '.join(packaging_materials_tags).lower()
+        if 'plastic' in materials_str or 'plastique' in materials_str:
+            packaging_type = 'plástico'
+        elif 'glass' in materials_str or 'verre' in materials_str:
+            packaging_type = 'vidrio'
+        elif 'cardboard' in materials_str or 'carton' in materials_str or 'pap' in materials_str:
+            packaging_type = 'cartón'
+        elif 'metal' in materials_str or 'metal' in materials_str:
+            packaging_type = 'metal'
+        else:
+            packaging_type = packaging_materials_tags[0].replace('en:', '').replace('-', ' ')
+    
+    packaging_materials = json.dumps(packaging_materials_tags) if packaging_materials_tags else None
+    
+    # Verificar si es reciclable
+    packaging_recycling_tags = product_json.get('packaging_recycling_tags', [])
+    packaging_recyclable = len(packaging_recycling_tags) > 0
+    
+    # Extraer origen
+    countries_tags = product_json.get('countries_tags', [])
+    # Asegurar que es una lista
+    if isinstance(countries_tags, str):
+        countries_tags = [countries_tags]
+    
+    origin_country = None
+    if countries_tags:
+        # Tomar el primer país (generalmente el país de origen)
+        origin_country = countries_tags[0].replace('en:', '').replace('-', ' ').title()
+    
+    countries_tags_json = json.dumps(countries_tags) if countries_tags else None
+    
+    # Detectar certificaciones
+    labels_tags = product_json.get('labels_tags', [])
+    # Asegurar que es una lista
+    if isinstance(labels_tags, str):
+        labels_tags = [labels_tags]
+    
+    labels_str = ' '.join(labels_tags).lower() if labels_tags else ''
+    
+    is_fair_trade = 'fair' in labels_str or 'trade' in labels_str
+    is_organic = 'organic' in labels_str or 'bio' in labels_str or 'ecocert' in labels_str
+    
+    labels_tags_json = json.dumps(labels_tags) if labels_tags else None
+    
+    # Retornar todos los datos unificados
     return {
+        # Información básica
         'name': product_json.get('product_name', 'Producto sin nombre')[:255],
         'barcode': product_json.get('code'),
         'category': category[:100] if category else None,
@@ -291,7 +375,21 @@ def extract_product_data(product_json: Dict) -> Dict:
             'Sin descripción'
         )[:1000],
         'unit': unit[:50] if unit else None,
-        'image_url': image_url
+        'image_url': image_url,
+        # Datos de sostenibilidad
+        'carbon_footprint': carbon_footprint,
+        'ecoscore_score': ecoscore_score,
+        'ecoscore_grade': ecoscore_grade,
+        'packaging_type': packaging_type,
+        'packaging_materials': packaging_materials,
+        'packaging_recyclable': packaging_recyclable,
+        'origin_country': origin_country,
+        'countries_tags': countries_tags_json,
+        'is_fair_trade': is_fair_trade,
+        'is_organic': is_organic,
+        'labels_tags': labels_tags_json,
+        'data_source': 'open_food_facts'
+        # Scores se calcularán después con calculate_sustainability_scores
     }
 
 
@@ -405,103 +503,6 @@ def complete_sustainability_data(product_json: Dict) -> None:
         product_json['carbon_footprint'] = round(max(0.1, min(30.0, estimated_co2)), 2)
 
 
-def extract_sustainability_data(product_json: Dict) -> Dict:
-    """
-    Extraer datos de sostenibilidad para la tabla product_sustainability_data
-    
-    Args:
-        product_json: JSON del producto de Open Food Facts
-        
-    Returns:
-        Diccionario con datos para insertar en tabla product_sustainability_data
-    """
-    # 3.5 Completar información faltante necesaria para calcular el scoring
-    # IMPORTANTE: Llamar ANTES de extraer los datos para asegurar que todos los campos estén completos
-    complete_sustainability_data(product_json)
-    
-    # Extraer datos de ecoscore
-    ecoscore_data = product_json.get('ecoscore_data', {})
-    agribalyse = ecoscore_data.get('agribalyse', {})
-    
-    # Priorizar carbon_footprint del producto (ya completado) sobre agribalyse
-    carbon_footprint = product_json.get('carbon_footprint')
-    if not carbon_footprint:
-        carbon_footprint = agribalyse.get('co2_total')
-        if carbon_footprint:
-            carbon_footprint = float(carbon_footprint)
-    else:
-        carbon_footprint = float(carbon_footprint) if isinstance(carbon_footprint, (int, float)) else None
-    
-    ecoscore_score = product_json.get('ecoscore_score')
-    ecoscore_grade = product_json.get('ecoscore_grade')
-    
-    # Procesar packaging
-    packaging_materials_tags = product_json.get('packaging_materials_tags', [])
-    # Asegurar que es una lista
-    if isinstance(packaging_materials_tags, str):
-        packaging_materials_tags = [packaging_materials_tags]
-    packaging_type = None
-    if packaging_materials_tags:
-        # Determinar tipo principal de packaging
-        materials_str = ' '.join(packaging_materials_tags).lower()
-        if 'plastic' in materials_str or 'plastique' in materials_str:
-            packaging_type = 'plástico'
-        elif 'glass' in materials_str or 'verre' in materials_str:
-            packaging_type = 'vidrio'
-        elif 'cardboard' in materials_str or 'carton' in materials_str or 'pap' in materials_str:
-            packaging_type = 'cartón'
-        elif 'metal' in materials_str or 'metal' in materials_str:
-            packaging_type = 'metal'
-        else:
-            packaging_type = packaging_materials_tags[0].replace('en:', '').replace('-', ' ')
-    
-    packaging_materials = json.dumps(packaging_materials_tags) if packaging_materials_tags else None
-    
-    # Verificar si es reciclable
-    packaging_recycling_tags = product_json.get('packaging_recycling_tags', [])
-    packaging_recyclable = len(packaging_recycling_tags) > 0
-    
-    # Extraer origen
-    countries_tags = product_json.get('countries_tags', [])
-    # Asegurar que es una lista
-    if isinstance(countries_tags, str):
-        countries_tags = [countries_tags]
-    
-    origin_country = None
-    if countries_tags:
-        # Tomar el primer país (generalmente el país de origen)
-        origin_country = countries_tags[0].replace('en:', '').replace('-', ' ').title()
-    
-    countries_tags_json = json.dumps(countries_tags) if countries_tags else None
-    
-    # Detectar certificaciones
-    labels_tags = product_json.get('labels_tags', [])
-    # Asegurar que es una lista
-    if isinstance(labels_tags, str):
-        labels_tags = [labels_tags]
-    
-    labels_str = ' '.join(labels_tags).lower() if labels_tags else ''
-    
-    is_fair_trade = 'fair' in labels_str or 'trade' in labels_str
-    is_organic = 'organic' in labels_str or 'bio' in labels_str or 'ecocert' in labels_str
-    
-    labels_tags_json = json.dumps(labels_tags) if labels_tags else None
-    
-
-    return {
-        'carbon_footprint': carbon_footprint,
-        'ecoscore_score': ecoscore_score,
-        'ecoscore_grade': ecoscore_grade,
-        'packaging_type': packaging_type,
-        'packaging_materials': packaging_materials,
-        'packaging_recyclable': packaging_recyclable,
-        'origin_country': origin_country,
-        'countries_tags': countries_tags_json,
-        'is_fair_trade': is_fair_trade,
-        'is_organic': is_organic,
-        'labels_tags': labels_tags_json,
-        'data_source': 'open_food_facts'
-    }
 
 
 def insert_product(conn, product_data: Dict) -> Optional[int]:
@@ -519,10 +520,10 @@ def insert_product(conn, product_data: Dict) -> Optional[int]:
     
     try:
         query = """
-            INSERT INTO products (name, barcode, category, brand, description, unit, image_url)
+            INSERT INTO products (product_name, barcode, category, brand, description, unit, image_url)
             VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (barcode) DO UPDATE SET
-                name = EXCLUDED.name,
+                product_name = EXCLUDED.product_name,
                 category = EXCLUDED.category,
                 brand = EXCLUDED.brand,
                 description = EXCLUDED.description,
@@ -554,27 +555,68 @@ def insert_product(conn, product_data: Dict) -> Optional[int]:
         cursor.close()
 
 
-def insert_sustainability_data(conn, product_id: int, sustainability_data: Dict):
+def insert_products_batch(conn, products_data: List[Dict]) -> Dict[str, int]:
     """
-    Insertar datos de sostenibilidad en product_sustainability_data
+    Insertar múltiples productos en la tabla products unificada usando inserción por lotes
     
     Args:
         conn: Conexión a PostgreSQL
-        product_id: ID del producto
-        sustainability_data: Datos de sostenibilidad
+        products_data: Lista de diccionarios con todos los datos del producto (básicos + sostenibilidad)
+        
+    Returns:
+        Diccionario mapeando barcode -> product_id
     """
+    if not products_data:
+        return {}
+    
     cursor = conn.cursor()
+    barcode_to_id = {}
     
     try:
-        query = """
-            INSERT INTO product_sustainability_data (
-                product_id, carbon_footprint, ecoscore_score, ecoscore_grade,
-                packaging_type, packaging_materials, packaging_recyclable,
-                origin_country, countries_tags, is_fair_trade, is_organic,
-                labels_tags, data_source
+        # Preparar datos para inserción (todos los campos de la tabla unificada)
+        values = [
+            (
+                p['name'],
+                p['barcode'],
+                p['category'],
+                p['brand'],
+                p['description'],
+                p['unit'],
+                p['image_url'],
+                # Datos de sostenibilidad
+                p.get('carbon_footprint'),
+                p.get('ecoscore_score'),
+                p.get('ecoscore_grade'),
+                p.get('packaging_type'),
+                p.get('packaging_materials'),
+                p.get('packaging_recyclable', False),
+                p.get('origin_country'),
+                p.get('countries_tags'),
+                p.get('is_fair_trade', False),
+                p.get('is_organic', False),
+                p.get('labels_tags'),
+                p.get('data_source', 'open_food_facts')
+                # Scores se calcularán después
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (product_id) DO UPDATE SET
+            for p in products_data
+        ]
+        
+        # Insertar usando execute_values con ON CONFLICT
+        query = """
+            INSERT INTO products (
+                product_name, barcode, category, brand, description, unit, image_url,
+                carbon_footprint, ecoscore_score, ecoscore_grade,
+                packaging_type, packaging_materials, packaging_recyclable,
+                origin_country, countries_tags, is_fair_trade, is_organic, labels_tags, data_source
+            )
+            VALUES %s
+            ON CONFLICT (barcode) DO UPDATE SET
+                product_name = EXCLUDED.product_name,
+                category = EXCLUDED.category,
+                brand = EXCLUDED.brand,
+                description = EXCLUDED.description,
+                unit = EXCLUDED.unit,
+                image_url = EXCLUDED.image_url,
                 carbon_footprint = EXCLUDED.carbon_footprint,
                 ecoscore_score = EXCLUDED.ecoscore_score,
                 ecoscore_grade = EXCLUDED.ecoscore_grade,
@@ -586,32 +628,36 @@ def insert_sustainability_data(conn, product_id: int, sustainability_data: Dict)
                 is_fair_trade = EXCLUDED.is_fair_trade,
                 is_organic = EXCLUDED.is_organic,
                 labels_tags = EXCLUDED.labels_tags,
+                data_source = EXCLUDED.data_source,
                 updated_at = CURRENT_TIMESTAMP
         """
         
-        cursor.execute(query, (
-            product_id,
-            sustainability_data['carbon_footprint'],
-            sustainability_data['ecoscore_score'],
-            sustainability_data['ecoscore_grade'],
-            sustainability_data['packaging_type'],
-            sustainability_data['packaging_materials'],
-            sustainability_data['packaging_recyclable'],
-            sustainability_data['origin_country'],
-            sustainability_data['countries_tags'],
-            sustainability_data['is_fair_trade'],
-            sustainability_data['is_organic'],
-            sustainability_data['labels_tags'],
-            sustainability_data['data_source']
-        ))
+        execute_values(cursor, query, values)
+        
+        # Obtener IDs de los productos insertados/actualizados
+        barcodes = [p['barcode'] for p in products_data if p.get('barcode')]
+        if barcodes:
+            cursor.execute(
+                "SELECT id, barcode FROM products WHERE barcode = ANY(%s)",
+                (barcodes,)
+            )
+            results = cursor.fetchall()
+            for product_id, barcode in results:
+                barcode_to_id[barcode] = product_id
         
         conn.commit()
+        return barcode_to_id
         
     except Exception as e:
         conn.rollback()
-        logger.error(f"Error insertando datos de sostenibilidad para producto {product_id}: {e}")
+        logger.error(f"Error insertando productos por lotes: {e}")
+        import traceback
+        traceback.print_exc()
+        return {}
     finally:
         cursor.close()
+
+
 
 
 def get_store_coordinates(store_name: str, city: str) -> Tuple[Optional[float], Optional[float]]:
@@ -787,7 +833,7 @@ def generate_synthetic_prices(conn, product_ids: List[int], store_ids: List[int]
         cursor.close()
 
 
-def load_sample_data():
+def load_sample_data(input_filename:str):
     """Función principal que orquesta todo el proceso"""
     logger.info("="*60)
     logger.info("CARGA DE DATOS DE MUESTRA - LiquiVerde")
@@ -803,32 +849,43 @@ def load_sample_data():
     
     try:
         # 1. Descargar productos de Open Food Facts
-        products = download_products_from_open_food_facts()
+        products = download_products_from_open_food_facts(input_filename)
         
         if not products:
             logger.error("No se descargaron productos. Abortando.")
             return
         
-        # 2. Insertar productos y datos de sostenibilidad
+        # 2. Insertar productos con todos sus datos (unificados) por lotes
         logger.info("\nInsertando productos en la base de datos...")
         product_ids = []
+        BATCH_SIZE = 5000  # Tamaño del lote para commits
+        
+        # Preparar todos los datos primero (unificados)
+        products_data = []
         
         for i, product_json in enumerate(products, 1):
-            # Extraer datos
-            product_data = extract_product_data(product_json)
-            sustainability_data = extract_sustainability_data(product_json)
+            # Extraer todos los datos unificados (básicos + sostenibilidad)
+            product_data = extract_product_data_unified(product_json)
+            products_data.append(product_data)
             
-            # Insertar producto
-            product_id = insert_product(conn, product_data)
+            if i % 100 == 0:
+                logger.info(f"  Preparados {i}/{len(products)} productos...")
+        
+        # Insertar por lotes
+        logger.info(f"Insertando {len(products_data)} productos en lotes de {BATCH_SIZE}...")
+        
+        for batch_start in range(0, len(products_data), BATCH_SIZE):
+            batch_end = min(batch_start + BATCH_SIZE, len(products_data))
+            batch_products = products_data[batch_start:batch_end]
             
-            if product_id:
+            # Insertar productos con todos sus datos en un solo paso
+            barcode_to_id = insert_products_batch(conn, batch_products)
+            
+            # Recopilar IDs insertados
+            for barcode, product_id in barcode_to_id.items():
                 product_ids.append(product_id)
-                
-                # Insertar datos de sostenibilidad
-                insert_sustainability_data(conn, product_id, sustainability_data)
-                
-                if i % 10 == 0:
-                    logger.info(f"  Procesados {i}/{len(products)} productos...")
+            
+            logger.info(f"  Procesados {batch_end}/{len(products_data)} productos...")
         
         logger.info(f"✓ {len(product_ids)} productos insertados correctamente")
         
@@ -850,7 +907,7 @@ def load_sample_data():
         cursor.execute("SELECT COUNT(*) FROM products")
         products_count = cursor.fetchone()[0]
         
-        cursor.execute("SELECT COUNT(*) FROM product_sustainability_data")
+        cursor.execute("SELECT COUNT(*) FROM products WHERE carbon_footprint IS NOT NULL OR ecoscore_score IS NOT NULL")
         sustainability_count = cursor.fetchone()[0]
         
         cursor.execute("SELECT COUNT(*) FROM stores")

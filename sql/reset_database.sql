@@ -9,8 +9,6 @@
 
 DROP TABLE IF EXISTS list_items CASCADE;
 DROP TABLE IF EXISTS shopping_lists CASCADE;
-DROP TABLE IF EXISTS sustainability_scores CASCADE;
-DROP TABLE IF EXISTS product_sustainability_data CASCADE;
 DROP TABLE IF EXISTS product_stores CASCADE;
 DROP TABLE IF EXISTS stores CASCADE;
 DROP TABLE IF EXISTS products CASCADE;
@@ -27,8 +25,6 @@ AND table_name IN (
     'products', 
     'stores', 
     'product_stores', 
-    'product_sustainability_data', 
-    'sustainability_scores', 
     'shopping_lists', 
     'list_items'
 );
